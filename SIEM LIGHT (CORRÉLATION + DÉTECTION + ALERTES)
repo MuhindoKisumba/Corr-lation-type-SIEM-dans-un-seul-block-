@@ -1,0 +1,164 @@
+#!/bin/bash
+
+# ==========================================
+#  SIEM LIGHT - CORRELATION EVENEMENTS
+# Logs réseau + détection anomalies + alertes
+# ==========================================
+
+APP_DIR="/opt/siem"
+PYTHON_SCRIPT="$APP_DIR/siem.py"
+
+echo " Installation dépendances..."
+sudo apt update
+sudo apt install -y python3 python3-pip sqlite3
+
+pip3 install pandas scikit-learn requests
+
+sudo mkdir -p $APP_DIR
+
+# ================================
+# BASE DE DONNEES SIEM
+# ================================
+sqlite3 $APP_DIR/siem.db <<EOF
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT,
+    ip TEXT,
+    event_type TEXT,
+    value REAL
+);
+EOF
+
+# ================================
+# SCRIPT SIEM PYTHON
+# ================================
+cat <<EOF > $PYTHON_SCRIPT
+import sqlite3, subprocess, re, datetime, requests
+import pandas as pd
+from sklearn.ensemble import IsolationForest
+
+DB = "$APP_DIR/siem.db"
+
+TELEGRAM_TOKEN = "BOT_TOKEN"
+CHAT_ID = "CHAT_ID"
+
+def send_alert(msg):
+    try:
+        requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+                     params={"chat_id": CHAT_ID, "text": msg})
+    except:
+        pass
+
+def collect_iptables():
+    output = subprocess.getoutput("iptables -L NET_STATS -v -n -x")
+    events = []
+
+    for line in output.split("\\n"):
+        m = re.search(r"(\\d+)\\s+(\\d+).*?(\\d+\\.\\d+\\.\\d+\\.\\d+)", line)
+        if m:
+            packets = int(m.group(1))
+            bytes_ = int(m.group(2))
+            ip = m.group(3)
+
+            events.append((ip, "traffic_bytes", bytes_))
+            events.append((ip, "traffic_packets", packets))
+
+    return events
+
+def save_events(events):
+    conn = sqlite3.connect(DB)
+    cur = conn.cursor()
+
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    for ip, etype, value in events:
+        cur.execute("INSERT INTO events (timestamp, ip, event_type, value) VALUES (?, ?, ?, ?)",
+                    (now, ip, etype, value))
+
+    conn.commit()
+    conn.close()
+
+def detect_anomalies():
+    conn = sqlite3.connect(DB)
+    df = pd.read_sql_query("SELECT ip, value FROM events WHERE event_type='traffic_bytes'", conn)
+
+    if len(df) < 10:
+        return
+
+    model = IsolationForest(contamination=0.1)
+    df["anomaly"] = model.fit_predict(df[["value"]])
+
+    anomalies = df[df["anomaly"] == -1]
+
+    for _, row in anomalies.iterrows():
+        send_alert(f" Anomalie détectée : IP {row['ip']} trafic anormal ({row['value']} bytes)")
+
+    conn.close()
+
+def correlation_rules():
+    conn = sqlite3.connect(DB)
+    cur = conn.cursor()
+
+    #  RULE 1: Trafic élevé
+    cur.execute("""
+    SELECT ip, SUM(value) as total
+    FROM events
+    WHERE event_type='traffic_bytes'
+    GROUP BY ip
+    HAVING total > 1000000000
+    """)
+
+    for ip, total in cur.fetchall():
+        send_alert(f" Gros consommateur : {ip} ({round(total/1e9,2)} GB)")
+
+    #  RULE 2: Scan réseau (beaucoup de paquets)
+    cur.execute("""
+    SELECT ip, SUM(value)
+    FROM events
+    WHERE event_type='traffic_packets'
+    GROUP BY ip
+    HAVING SUM(value) > 50000
+    """)
+
+    for ip, total in cur.fetchall():
+        send_alert(f" Scan possible : {ip} ({total} paquets)")
+
+    conn.close()
+
+def main():
+    events = collect_iptables()
+    save_events(events)
+    detect_anomalies()
+    correlation_rules()
+
+if __name__ == "__main__":
+    main()
+EOF
+
+# ================================
+# SERVICE SYSTEMD
+# ================================
+cat <<EOF > /etc/systemd/system/siem.service
+[Unit]
+Description=SIEM Engine
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 $PYTHON_SCRIPT
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable siem
+
+# ================================
+# CRON (EXECUTION PERIODIQUE)
+# ================================
+(crontab -l 2>/dev/null; echo "* * * * * /usr/bin/python3 $PYTHON_SCRIPT") | crontab -
+
+echo " SIEM ACTIF"
+echo " Corrélation + IA + alertes Telegram"
+echo " Détection : anomalies / scan / gros trafic"
